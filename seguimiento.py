@@ -115,7 +115,7 @@ def preparar_video(entrada, salida="entrada_lista.mp4", max_seg=20, ancho_max=96
 
 
 def a_h264(entrada, salida=None):
-    """Convierte el video a H.264 para poder verlo en el navegador / Colab / Gradio."""
+    """Convierte el video a H.264 para poder verlo en el navegador (Colab o Streamlit)."""
     salida = salida or entrada.replace(".mp4", "_h264.mp4")
     os.system(f'ffmpeg -y -loglevel error -i "{entrada}" -vcodec libx264 '
               f'-preset veryfast -pix_fmt yuv420p "{salida}"')
@@ -125,6 +125,22 @@ def a_h264(entrada, salida=None):
 # ---------------------------------------------------------------------------
 # 2. Seguimiento + conteo
 # ---------------------------------------------------------------------------
+# Nombres en español de las clases del dataset (sin tildes: cv2.putText no las dibuja)
+TRADUCCION_CLASES = {
+    "freshripe": "Maduro fresco",
+    "freshunripe": "Verde fresco",
+    "overripe": "Sobremaduro",
+    "ripe": "Maduro",
+    "rotten": "Podrido",
+    "unripe": "Verde",
+}
+
+
+def nombres_es(names):
+    """Devuelve {indice: nombre en español}; deja igual las clases sin traducción."""
+    return {k: TRADUCCION_CLASES.get(v, v) for k, v in names.items()}
+
+
 DIRECCIONES = {
     "izq_der": "Izquierda → derecha",
     "der_izq": "Derecha → izquierda",
@@ -141,9 +157,9 @@ class ContadorTracking:
 
     def __init__(self, model, tracker="bytetrack.yaml", conf=0.1, linea_rel=0.5,
                  direccion="izq_der", imgsz=640, largo_trayectoria=40,
-                 guardar_filas=True):
+                 guardar_filas=True, traducir=False):
         self.model = model
-        self.nombres = model.names
+        self.nombres = nombres_es(model.names) if traducir else model.names
         self.tracker, self.conf, self.imgsz = tracker, conf, imgsz
         self.linea_rel, self.direccion = linea_rel, direccion
         self.largo = largo_trayectoria
@@ -286,7 +302,7 @@ class ContadorTracking:
 def procesar_video(model, fuente, salida="salida_tracking.mp4",
                    tracker="bytetrack.yaml", conf=0.1, linea_rel=0.5,
                    largo_trayectoria=40, carpeta_csv=".", progreso=None,
-                   direccion="izq_der", imgsz=640):
+                   direccion="izq_der", imgsz=640, traducir=False):
     """Ejecuta YOLO + tracker sobre un archivo de video.
 
     - Dibuja caja, ID y clase (votada) de cada objeto, y su trayectoria.
@@ -305,7 +321,7 @@ def procesar_video(model, fuente, salida="salida_tracking.mp4",
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     out = cv2.VideoWriter(salida, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
     cont = ContadorTracking(model, tracker, conf, linea_rel, direccion, imgsz,
-                            largo_trayectoria)
+                            largo_trayectoria, traducir=traducir)
     t0 = time.time()
     while True:
         ok, frame = cap.read()

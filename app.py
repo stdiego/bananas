@@ -96,7 +96,9 @@ with st.sidebar:
                              help="Menor = más rápido (más cuadros por segundo) pero detecta "
                                   "peor los bananos pequeños.")
     st.divider()
-    st.markdown("**Clases:** " + ", ".join(nombres_clases().values()))
+    st.markdown("**Estados de maduración:**")
+    st.markdown("\n".join(f"- {sg.TRADUCCION_CLASES.get(n, n)} *({n})*"
+                           for n in nombres_clases().values()))
 
 with st.expander("¿Cómo funciona?"):
     st.markdown("""
@@ -146,7 +148,7 @@ with tab_video:
             res = sg.procesar_video(
                 model, entrada, os.path.join(trabajo, "salida.mp4"),
                 tracker=f"{tracker}.yaml", conf=conf, linea_rel=linea,
-                direccion=direccion, carpeta_csv=trabajo,
+                direccion=direccion, carpeta_csv=trabajo, traducir=True,
                 progreso=lambda f: barra.progress(f, text=f"Detectando y rastreando... {f:.0%}"))
             barra.progress(1.0, text="Listo")
 
@@ -203,7 +205,7 @@ with tab_camara:
     cv_prev = st.session_state.get("cont_vivo")
     if cv_prev is None or cv_prev.tracker != f"{tracker}.yaml":
         st.session_state["cont_vivo"] = sg.ContadorTracking(
-            YOLO(PESOS), tracker=f"{tracker}.yaml", guardar_filas=False)
+            YOLO(PESOS), tracker=f"{tracker}.yaml", guardar_filas=False, traducir=True)
     cont = st.session_state["cont_vivo"]
     # Los demás parámetros se pueden cambiar en caliente
     cont.conf, cont.linea_rel, cont.direccion, cont.imgsz = conf, linea, direccion, imgsz

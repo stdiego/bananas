@@ -3,14 +3,16 @@ seguimiento.py - Seguimiento multiobjeto de bananos con YOLO11 + ByteTrack.
 
 Funciones principales:
   crear_video_banda()  -> genera un video de "banda transportadora" con imágenes de test
-  procesar_video()     -> detecta + rastrea (ByteTrack), dibuja IDs y trayectorias,
-                          cuenta los bananos que cruzan una línea y asigna a cada ID
-                          una clase final por voto mayoritario.
+  ContadorTracking     -> estado del seguimiento cuadro a cuadro (video o cámara):
+                          IDs, trayectorias, conteo por cruce de línea en la
+                          dirección elegida y clase final por voto mayoritario.
+  procesar_video()     -> aplica ContadorTracking a un archivo de video y guarda CSV.
 """
 import csv
 import glob
 import os
 import random
+import threading
 import time
 from collections import Counter, defaultdict, deque
 
@@ -123,125 +125,206 @@ def a_h264(entrada, salida=None):
 # ---------------------------------------------------------------------------
 # 2. Seguimiento + conteo
 # ---------------------------------------------------------------------------
+DIRECCIONES = {
+    "izq_der": "Izquierda → derecha",
+    "der_izq": "Derecha → izquierda",
+    "ambas": "Ambas direcciones",
+}
+
+
+class ContadorTracking:
+    """Estado del seguimiento de UNA fuente (un video o una cámara).
+
+    Se le pasa cuadro a cuadro con `procesar_cuadro()`. Lo usan tanto el modo
+    video (procesar_video) como el modo cámara en vivo (Streamlit + WebRTC).
+    """
+
+    def __init__(self, model, tracker="bytetrack.yaml", conf=0.1, linea_rel=0.5,
+                 direccion="izq_der", imgsz=640, largo_trayectoria=40,
+                 guardar_filas=True):
+        self.model = model
+        self.nombres = model.names
+        self.tracker, self.conf, self.imgsz = tracker, conf, imgsz
+        self.linea_rel, self.direccion = linea_rel, direccion
+        self.largo = largo_trayectoria
+        self.guardar_filas = guardar_filas
+        self.lock = threading.Lock()      # el modo cámara lee el estado desde otro hilo
+        self.reiniciar()
+
+    def reiniciar(self):
+        """Borra conteos y trayectorias (y reinicia el tracker si ya existía)."""
+        with self.lock:
+            self.trayectorias = defaultdict(lambda: deque(maxlen=self.largo))
+            self.votos = defaultdict(Counter)       # id -> Counter(clase)
+            self.primer, self.ultimo = {}, {}
+            self.contados = {}                      # id -> (cuadro, sentido)
+            self.filas = []
+            self.n = 0
+            pred = getattr(self.model, "predictor", None)
+            if pred is not None and getattr(pred, "trackers", None):
+                for t in pred.trackers:
+                    t.reset()
+
+    def _cruzo(self, px, cx, linea_x):
+        if self.direccion in ("izq_der", "ambas") and px < linea_x <= cx:
+            return "→"
+        if self.direccion in ("der_izq", "ambas") and px >= linea_x > cx:
+            return "←"
+        return None
+
+    def procesar_cuadro(self, frame):
+        """Detecta + rastrea en un cuadro BGR, actualiza el estado y devuelve
+        el cuadro anotado (IDs, trayectorias, línea y panel de totales)."""
+        H, W = frame.shape[:2]
+        linea_x = int(W * self.linea_rel)
+        res = self.model.track(frame, persist=True, tracker=self.tracker,
+                               conf=self.conf, imgsz=self.imgsz, verbose=False)[0]
+        with self.lock:
+            self.n += 1
+            n = self.n
+            if res.boxes is not None and res.boxes.id is not None:
+                cajas = res.boxes.xyxy.cpu().numpy()
+                ids = res.boxes.id.int().cpu().tolist()
+                clases = res.boxes.cls.int().cpu().tolist()
+                confs = res.boxes.conf.cpu().tolist()
+                for (x1, y1, x2, y2), tid, c, s in zip(cajas, ids, clases, confs):
+                    cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
+                    self.votos[tid][c] += 1
+                    self.primer.setdefault(tid, n)
+                    self.ultimo[tid] = n
+                    if self.trayectorias[tid] and tid not in self.contados:
+                        sentido = self._cruzo(self.trayectorias[tid][-1][0], cx, linea_x)
+                        if sentido:
+                            self.contados[tid] = (n, sentido)
+                    self.trayectorias[tid].append((cx, cy))
+                    if self.guardar_filas:
+                        self.filas.append([n, tid, self.nombres[c], round(s, 3),
+                                           int(x1), int(y1), int(x2), int(y2)])
+
+                    col = color_id(tid)
+                    clase_v = self.nombres[self.votos[tid].most_common(1)[0][0]]
+                    cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), col, 2)
+                    etiqueta = f"ID {tid} | {clase_v} {s:.2f}"
+                    (tw, th), _ = cv2.getTextSize(etiqueta, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+                    cv2.rectangle(frame, (int(x1), int(y1) - th - 8),
+                                  (int(x1) + tw + 6, int(y1)), col, -1)
+                    cv2.putText(frame, etiqueta, (int(x1) + 3, int(y1) - 5),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                    pts = np.array(self.trayectorias[tid], np.int32)
+                    if len(pts) > 1:
+                        cv2.polylines(frame, [pts], False, col, 3)
+
+            # En cámara en vivo se olvidan las trayectorias de IDs que ya no se ven
+            if not self.guardar_filas and n % 100 == 0:
+                for tid in [t for t, u in self.ultimo.items() if u < n - 100]:
+                    self.trayectorias.pop(tid, None)
+
+            conteo = self._conteo_por_clase()
+            total = len(self.contados)
+
+        # Línea de conteo y panel de totales
+        cv2.line(frame, (linea_x, 0), (linea_x, H), (0, 255, 255), 3)
+        flecha = {"izq_der": "->", "der_izq": "<-", "ambas": "<->"}[self.direccion]
+        cv2.putText(frame, flecha, (linea_x + 8, H - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+        cv2.rectangle(frame, (10, 10), (300, 45 + 26 * max(len(conteo), 1)), (0, 0, 0), -1)
+        cv2.putText(frame, f"Total contados: {total}", (20, 38),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
+        for k, (cl, v) in enumerate(sorted(conteo.items())):
+            cv2.putText(frame, f"{cl}: {v}", (20, 64 + 26 * k),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+        return frame
+
+    def _conteo_por_clase(self):
+        return dict(Counter(self.nombres[self.votos[i].most_common(1)[0][0]]
+                            for i in self.contados))
+
+    def resumen(self):
+        """Tabla por ID: clase final por voto, estabilidad del voto, cuadros visto."""
+        with self.lock:
+            filas = []
+            for tid in sorted(self.votos):
+                total = sum(self.votos[tid].values())
+                c, v = self.votos[tid].most_common(1)[0]
+                filas.append({
+                    "id": tid,
+                    "clase_final": self.nombres[c],
+                    "acuerdo_voto": round(v / total, 2),   # qué tan estable fue la clase
+                    "frames_visto": total,
+                    "primer_frame": self.primer[tid],
+                    "ultimo_frame": self.ultimo[tid],
+                    "cruzo_linea": tid in self.contados,
+                    "sentido": self.contados[tid][1] if tid in self.contados else "",
+                })
+            return filas
+
+    def estado(self):
+        """Resumen rápido (para mostrar en vivo)."""
+        with self.lock:
+            return {"cuadros": self.n, "ids_unicos": len(self.votos),
+                    "contados": len(self.contados),
+                    "conteo_por_clase": self._conteo_por_clase()}
+
+    def guardar_csv(self, carpeta="."):
+        os.makedirs(carpeta, exist_ok=True)
+        det_csv = os.path.join(carpeta, "detecciones_por_frame.csv")
+        with self.lock:
+            filas = list(self.filas)
+        with open(det_csv, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["frame", "id", "clase", "conf", "x1", "y1", "x2", "y2"])
+            w.writerows(filas)
+        resumen = self.resumen()
+        res_csv = os.path.join(carpeta, "resumen_por_id.csv")
+        with open(res_csv, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(resumen[0].keys()) if resumen else ["id"])
+            w.writeheader()
+            w.writerows(resumen)
+        return det_csv, res_csv
+
+
 def procesar_video(model, fuente, salida="salida_tracking.mp4",
                    tracker="bytetrack.yaml", conf=0.1, linea_rel=0.5,
-                   largo_trayectoria=40, carpeta_csv=".", progreso=None):
-    """Ejecuta YOLO + tracker cuadro a cuadro.
+                   largo_trayectoria=40, carpeta_csv=".", progreso=None,
+                   direccion="izq_der", imgsz=640):
+    """Ejecuta YOLO + tracker sobre un archivo de video.
 
-    - Dibuja caja, ID y clase (votada) de cada objeto.
-    - Dibuja la trayectoria (últimos `largo_trayectoria` centros).
+    - Dibuja caja, ID y clase (votada) de cada objeto, y su trayectoria.
     - Cuenta cada ID una sola vez cuando su centro cruza la línea vertical
-      ubicada en `linea_rel` * ancho (de izquierda a derecha).
+      ubicada en `linea_rel` * ancho, en la `direccion` elegida
+      ("izq_der", "der_izq" o "ambas").
     - Guarda detecciones por cuadro y resumen por ID en CSV.
     progreso: función opcional f(fraccion) para mostrar avance (Streamlit).
     Nota: conf=0.1 deja pasar detecciones de baja confianza; ByteTrack las
     necesita para su segunda etapa de asociación (track_low_thresh=0.1).
-    Devuelve un diccionario con el resumen.
     """
     cap = cv2.VideoCapture(fuente)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    linea_x = int(W * linea_rel)
     out = cv2.VideoWriter(salida, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
-    nombres = model.names
-
-    trayectorias = defaultdict(lambda: deque(maxlen=largo_trayectoria))
-    votos = defaultdict(Counter)           # id -> Counter(clase)
-    primer, ultimo = {}, {}
-    contados = {}                          # id -> frame en que cruzó
-    filas = []
-    n, t0 = 0, time.time()
-
+    cont = ContadorTracking(model, tracker, conf, linea_rel, direccion, imgsz,
+                            largo_trayectoria)
+    t0 = time.time()
     while True:
         ok, frame = cap.read()
         if not ok:
             break
-        n += 1
-        res = model.track(frame, persist=True, tracker=tracker, conf=conf,
-                          verbose=False)[0]
-
-        if res.boxes is not None and res.boxes.id is not None:
-            cajas = res.boxes.xyxy.cpu().numpy()
-            ids = res.boxes.id.int().cpu().tolist()
-            clases = res.boxes.cls.int().cpu().tolist()
-            confs = res.boxes.conf.cpu().tolist()
-            for (x1, y1, x2, y2), tid, c, s in zip(cajas, ids, clases, confs):
-                cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
-                votos[tid][c] += 1
-                primer.setdefault(tid, n)
-                ultimo[tid] = n
-                # Cruce de línea: centro anterior a la izquierda, actual a la derecha
-                if trayectorias[tid]:
-                    px = trayectorias[tid][-1][0]
-                    if px < linea_x <= cx and tid not in contados:
-                        contados[tid] = n
-                trayectorias[tid].append((cx, cy))
-                filas.append([n, tid, nombres[c], round(s, 3),
-                              int(x1), int(y1), int(x2), int(y2)])
-
-                col = color_id(tid)
-                clase_v = nombres[votos[tid].most_common(1)[0][0]]
-                cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), col, 2)
-                etiqueta = f"ID {tid} | {clase_v} {s:.2f}"
-                (tw, th), _ = cv2.getTextSize(etiqueta, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-                cv2.rectangle(frame, (int(x1), int(y1) - th - 8), (int(x1) + tw + 6, int(y1)), col, -1)
-                cv2.putText(frame, etiqueta, (int(x1) + 3, int(y1) - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                pts = np.array(trayectorias[tid], np.int32)
-                if len(pts) > 1:
-                    cv2.polylines(frame, [pts], False, col, 3)
-
-        # Línea de conteo y panel de totales
-        cv2.line(frame, (linea_x, 0), (linea_x, H), (0, 255, 255), 3)
-        conteo = Counter(nombres[votos[i].most_common(1)[0][0]] for i in contados)
-        cv2.rectangle(frame, (10, 10), (300, 45 + 26 * max(len(conteo), 1)), (0, 0, 0), -1)
-        cv2.putText(frame, f"Total contados: {len(contados)}", (20, 38),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
-        for k, (cl, v) in enumerate(sorted(conteo.items())):
-            cv2.putText(frame, f"{cl}: {v}", (20, 64 + 26 * k),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
-        out.write(frame)
-        if progreso is not None and n % 5 == 0:
-            progreso(min(n / total, 1.0))
-
+        out.write(cont.procesar_cuadro(frame))
+        if progreso is not None and cont.n % 5 == 0:
+            progreso(min(cont.n / total, 1.0))
     cap.release()
     out.release()
     t = time.time() - t0
 
-    # --- CSV ---
-    os.makedirs(carpeta_csv, exist_ok=True)
-    det_csv = os.path.join(carpeta_csv, "detecciones_por_frame.csv")
-    with open(det_csv, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["frame", "id", "clase", "conf", "x1", "y1", "x2", "y2"])
-        w.writerows(filas)
-
-    resumen = []
-    for tid in sorted(votos):
-        total = sum(votos[tid].values())
-        c, v = votos[tid].most_common(1)[0]
-        resumen.append({
-            "id": tid,
-            "clase_final": nombres[c],
-            "acuerdo_voto": round(v / total, 2),   # qué tan estable fue la clase
-            "frames_visto": total,
-            "primer_frame": primer[tid],
-            "ultimo_frame": ultimo[tid],
-            "cruzo_linea": tid in contados,
-        })
-    res_csv = os.path.join(carpeta_csv, "resumen_por_id.csv")
-    with open(res_csv, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(resumen[0].keys()) if resumen else ["id"])
-        w.writeheader()
-        w.writerows(resumen)
-
+    det_csv, res_csv = cont.guardar_csv(carpeta_csv)
+    resumen = cont.resumen()
     return {
-        "frames": n,
-        "fps_procesamiento": round(n / t, 1) if t else 0,
-        "ids_unicos": len(votos),
-        "contados": len(contados),
+        "frames": cont.n,
+        "fps_procesamiento": round(cont.n / t, 1) if t else 0,
+        "ids_unicos": len(resumen),
+        "contados": sum(r["cruzo_linea"] for r in resumen),
         "conteo_por_clase": dict(Counter(r["clase_final"] for r in resumen if r["cruzo_linea"])),
         "video": salida,
         "csv_detecciones": det_csv,

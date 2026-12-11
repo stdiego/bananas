@@ -4,3 +4,4 @@ runs/
 *.csv
 salida*.mp4
 entrada*.mp4
+.streamlit/secrets.toml

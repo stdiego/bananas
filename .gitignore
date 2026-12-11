@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+runs/
+*.csv
+salida*.mp4
+entrada*.mp4
